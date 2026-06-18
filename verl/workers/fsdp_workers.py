@@ -327,6 +327,20 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
             if enable_gradient_checkpointing:
                 actor_module.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+            # UPDATE: Add freeze vision encoder. Use the code from EasyR1: https://github.com/hiyouga/EasyR1/blob/e5522e2eb221092f075a577b7fdd47a385b2e8c4/verl/workers/fsdp_workers.py#L228
+            if role == "actor" and optim_config is not None:
+                if optim_config.get("freeze_vision_tower", False):
+                    if hasattr(actor_module, "model") and hasattr(actor_module.model, "visual"):  # transformers >= 4.52.0
+                        actor_module.model.visual.requires_grad_(False)
+                        fsdp_config.use_orig_params = True  # True: Enable FSDP to work with mixing frozen or unfrozen parameters
+                        print("⚠️ Vision tower is set to not trainable.")
+                    elif hasattr(actor_module, "visual"):  # transformers < 4.52.0
+                        actor_module.visual.requires_grad_(False)
+                        fsdp_config.use_orig_params = True  # True: Enable FSDP to work with mixing frozen or unfrozen parameters
+                        print("⚠️ Vision tower is set to not trainable.")
+                    else:
+                        print("⚠️ No vision tower found.")
             if self._is_lora:
                 print("Applying LoRA to actor module")
                 actor_module.enable_input_require_grads()

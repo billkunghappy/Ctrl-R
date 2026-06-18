@@ -264,6 +264,7 @@ def compute_grpo_outcome_advantage(
     index: np.ndarray,
     epsilon: float = 1e-6,
     norm_adv_by_std_in_grpo: bool = True,
+    anchors: Optional[list[int]] = None,
     config: Optional[AlgoConfig] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
@@ -281,6 +282,8 @@ def compute_grpo_outcome_advantage(
             small value to avoid division by zero
         norm_adv_by_std_in_grpo: `(bool)`
             whether to scale the GRPO advantage
+        anchors: `(Optional[list[int]])`
+            list where anchors[i] == 1 indicates sample i is an anchor
         config: `(Optional[AlgoConfig])`
             algorithm configuration object
 
@@ -294,9 +297,12 @@ def compute_grpo_outcome_advantage(
         Returns: `(torch.Tensor)`
             shape is (bs, response_length)
     """
+    print(f"👀 Entering GRPO advantage computation with anchors: {anchors is not None}")
+    
     scores = token_level_rewards.sum(dim=-1)
 
     id2score = defaultdict(list)
+    id2anchor_indices = defaultdict(list)
     id2mean = {}
     id2std = {}
 
@@ -304,13 +310,25 @@ def compute_grpo_outcome_advantage(
         bsz = scores.shape[0]
         for i in range(bsz):
             id2score[index[i]].append(scores[i])
+            if anchors is not None and anchors[i] == 1:
+                id2anchor_indices[index[i]].append(len(id2score[index[i]]) - 1) # only append the idx of the anchor
         for idx in id2score:
             if len(id2score[idx]) == 1:
                 id2mean[idx] = torch.tensor(0.0)
                 id2std[idx] = torch.tensor(1.0)
             elif len(id2score[idx]) > 1:
                 scores_tensor = torch.stack(id2score[idx])
-                id2mean[idx] = torch.mean(scores_tensor)
+                # Slicing logic for SR-GRPO (Self-Relative) using anchors list
+                if anchors is not None and idx in id2anchor_indices and len(id2anchor_indices[idx]) > 0:
+                    anchor_indices = id2anchor_indices[idx]
+                    print(f"==>> anchor_indices: {anchor_indices}")
+                    stats_tensor = scores_tensor[anchor_indices]
+                    if len(stats_tensor) <= 1:
+                        print(f"⚠ Warning: stats_tensor has only {len(stats_tensor)} element! This might not be the desired behavior.")
+                else:
+                    stats_tensor = scores_tensor
+                id2mean[idx] = torch.mean(stats_tensor)
+                 # Use scores_tensor for std if stats_tensor has only one element
                 id2std[idx] = torch.std(scores_tensor)
             else:
                 raise ValueError(f"no score in prompt index: {idx}")
@@ -819,8 +837,9 @@ def compute_policy_loss_vanilla(
     advantages: torch.Tensor,
     response_mask: torch.Tensor,
     loss_agg_mode: str = "token-mean",
-    config: Optional[DictConfig | AlgoConfig] = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    config: Optional[ActorConfig] = None,
+    rollout_is_weights: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, dict[str, Any]]:
     """
     Compute the clipped policy objective and related metrics for PPO.
 
@@ -838,6 +857,10 @@ def compute_policy_loss_vanilla(
             Mask indicating which tokens to include in the loss, shape (batch_size, response_length).
         loss_agg_mode (str, optional):
             Aggregation mode for `agg_loss`. Defaults to "token-mean".
+        config: `(verl.trainer.config.ActorConfig)`:
+            config for the actor.
+        rollout_log_probs: `(torch.Tensor)`:
+            log probabilities of actions under the rollout policy, shape (batch_size, response_length).
     """
 
     assert config is not None
@@ -884,6 +907,11 @@ def compute_policy_loss_vanilla(
     )
 
     pg_losses = torch.where(advantages < 0, clip_pg_losses2, clip_pg_losses1)
+
+    # Apply rollout correction weights if provided
+    if rollout_is_weights is not None:
+        pg_losses = pg_losses * rollout_is_weights
+
     pg_loss = agg_loss(loss_mat=pg_losses, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
 
     return pg_loss, pg_clipfrac, ppo_kl, pg_clipfrac_lower

@@ -55,10 +55,10 @@ def default_compute_score(
 
         # from . import math_verify
         # res = math_verify.compute_score(solution_str, ground_truth)
-    elif data_source == "math_dapo" or data_source.startswith("aime"):
+    elif data_source == "math_dapo" or data_source.startswith("aime") or data_source.startswith("amc") or data_source.startswith("math500"):
         from . import math_dapo
 
-        res = math_dapo.compute_score(solution_str, ground_truth)
+        res = math_dapo.compute_score(solution_str, ground_truth, strict_box_verify=True) # Set to True for strict boxed verification
     elif data_source in [
         "numina_aops_forum",
         "numina_synthetic_math",

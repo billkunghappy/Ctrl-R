@@ -127,6 +127,28 @@ class RLHFDataset(Dataset):
         for i, parquet_file in enumerate(data_files):
             self.data_files[i] = copy_to_local(src=parquet_file, cache_dir=self.cache_dir, use_shm=self.use_shm)
 
+    # Adhoc fix for the calculating accurate token length with image
+    def _preprocess_fn(self, sample):
+        from verl.utils.dataset.vision_utils import process_image, process_video
+        try:
+            chat = sample[self.prompt_key]
+            prompt_with_chat_template = self.tokenizer.apply_chat_template(chat, add_generation_prompt=True, tokenize=False)
+            row_dict = dict()
+            if self.image_key in sample:
+                raw_prompt = prompt_with_chat_template.replace('<image>', '<|vision_start|><|image_pad|><|vision_end|>')
+                # Process images
+                images = [process_image(image) for image in sample[self.image_key]]        
+            else:
+                raw_prompt = prompt_with_chat_template
+                images = None
+            model_inputs = self.processor(text=[raw_prompt], images=images, return_tensors="pt")
+            input_len = model_inputs.pop("input_ids").size(-1)
+
+            return input_len
+        except Exception as e:
+            logger.warning(f"Error in _preprocess_fn: {e}. Skipping sample.")
+            return 1000000000000 # Make the model drop this sample
+    
     def _read_files_and_tokenize(self):
         dataframes = []
         for parquet_file in self.data_files:
@@ -171,6 +193,15 @@ class RLHFDataset(Dataset):
                 num_proc=self.num_workers,
                 desc=f"Filtering prompts longer than {self.max_prompt_length} tokens",
             )
+            print(f'filter dataset len from {original_len} to {len(self.dataframe)}')
+        # if self.filter_overlong_prompts:
+        #     tokenizer = self.tokenizer
+        #     prompt_key = self.prompt_key
+        #     self.dataframe = self.dataframe.filter(
+        #         lambda doc: len(tokenizer.apply_chat_template(doc[prompt_key], add_generation_prompt=True)) <= self.max_prompt_length,
+        #         num_proc=self.num_workers,
+        #         desc=f"Filtering prompts longer than {self.max_prompt_length} tokens",
+        #     )
 
             print(f"filter dataset len: {len(dataframe)}")
         return dataframe

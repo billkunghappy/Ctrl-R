@@ -41,7 +41,7 @@ actor_rollout_ref:
   hybrid_engine: true
 
   # Timeout for operations executed against the process group
-  nccl_timeout: 600
+  nccl_timeout: 12000
 
   # common configs for the model
   model:
@@ -101,13 +101,64 @@ actor_rollout_ref:
 
   # Rollout model config.
   rollout:
-
-    # may get higher throughput when set to True. When activated, Please increase max_num_batched_tokens or decrease max_model_len.
-    enable_chunked_prefill: True
-
     # Which loader to use for rollout model weights: dummy_dtensor, hf, megatron, etc.
     # safetensors (for huge model, and set use_shm=True); dummy_dtensor: randomly init model weight
     load_format: dummy_dtensor
+    tensor_model_parallel_size: 2
+    max_num_batched_tokens: 8192
+    max_model_len: null
+    max_num_seqs: 1024
+    log_prob_micro_batch_size: null # will be deprecated, use log_prob_micro_batch_size_per_gpu
+    log_prob_micro_batch_size_per_gpu: null
+    log_prob_use_dynamic_bsz: ${actor_rollout_ref.actor.use_dynamic_bsz}
+    log_prob_max_token_len_per_gpu: ${actor_rollout_ref.actor.ppo_max_token_len_per_gpu}
+    disable_log_stats: True
+    enable_chunked_prefill: True # may get higher throughput when set to True. When activated, Please increase max_num_batched_tokens or decrease max_model_len.
+    # for hf rollout
+    do_sample: True
+    # number of responses (i.e. num sample times)
+    n: 1 # > 1 for grpo
+    custom_rollout_flag: null # flag for custom rollout method. Will later be used in the rollout engine to determine rollout strategy.
+    custom_rollout_args:
+      # args for custom rollout method
+      reasoning_module_path: null # path to the reasoning module.
+      exp_r: 0.0 # exploration rate for rollout, 0.0 means no exploration
+      batch_exp_r: 1.0 # exploration rate for a full rollout batch to explore. 0.5 means there's 50% chance to do exploration rollout of a batch. Within the batch, the model will do exploration with explore exp_r*rollout.n examples.
+      temperature_exp: null # temperature for exploration rollout, only for vllm rollout. (Currently Deprecated)
+      response_length_offset: 100 # decrease the max generation length by this offset to avoide out of length after adding reasoning module into the response
+      add_think_token: False # add "<think>\n\n" token before reasoning module, only for vllm rollout and for Qwen3 series models
+      dynamic_temperature: False # enable dynamic temperature for rollout, only for vllm rollout
+      dynamic_temperature_global: False # enable dynamic temperature for rollout, only for vllm rollout. If True, the temperature will be a list of values, one for each sequence in the batch.
+      dynamic_batch_exp_r: False # enable dynamic batch exploration rate. When entropy is higher than 1, disable exploration, otherwise enable exploration with batch_exp_r. This is only for vllm rollout.
+      dynamic_batch_exp_entropy_thres: 1 # if the non_rm entropy is higher than this threshold, disable exploration, otherwise enable exploration with batch_exp_r.
+      mix_reasoning_modules: False # mix reasoning modules in the batch, only for vllm rollout. If True, each sequence in the batch will have a different reasoning module.
+      mix_constraint_types: "batch" # ["batch", "data", "rollout"], each means that the reasoning type is mixed "under" this level.
+      sep_gen: False # separate generation and reasoning module, only when custom_rollout_flag is "ctrlg"
+      ctrlg_reasoning_type_list: null # a list for ctrlg reasoning type, e.g., ["Backwarding", "Reflection"]
+      replay_rollout: false # boolean, whether to enable replay rollout
+      replay_rollout_init_file: ""  # string, path to the initial replay rollout pickle file. If empty, will not load any initial replay rollout.
+      replay_rollout_dir: ""  # string, path to directory containing replay rollout pickle files. Each files will have a name f"{global_step}.pkl"
+      max_replay_num_per_constraint: 16 # int, maximum number of replay samples to store per constraint
+      debug_skip_gen: False # If set to true, will skip the generation and fill to the max response length with random token ids.
+    engine_kwargs: # inference engine parameters
+      vllm:
+        swap_space: null # null means "use the engine default value" (usually 4 GB), setting it to, e.g., 32 means 32 GB
+        logits_processors: null # null means "use the engine default value", e.g., for ctrlg, use ctrlg_custom.Qwen3BaseCtrlgProcessorV1
+        logprobs_mode: "raw_logprobs" # options: raw_logprobs, processed_logprobs, raw_logits, and processed_logits
+      sglang:
+        attention_backend: null # null means use the engine default value, available options: flashinfer, triton, flashmla
+    val_kwargs:
+      # sampling parameters for validation
+      top_k: -1 # 0 for hf rollout, -1 for vllm rollout
+      top_p: 1.0
+      temperature: 0
+      n: 1
+      do_sample: False # default eager for validation
+    multi_turn:
+      enable: False  # should set rollout.name to sglang_async if True
+      max_turns: null  # null for no limit (default max_length // 3)
+      tool_config_path: null  # null for no tool
+      format: chatml  # chatml, more formats will be supported in the future
 
     # for huge model, layered summon can save memory (prevent OOM) but make it slower
     layered_summon: False
@@ -137,8 +188,27 @@ custom_reward_function:
   # The name of the reward function within the specified file. Default is 'compute_score'.
   name: compute_score
 
+  reward_kwargs:
+    ctrlg_dict_name: null # e.g. "CONSTRAINTS_DICT_V1"
+    ctrlg_reasoning_type_list: null # a list for ctrlg reasoning type, e.g., ["Backwarding", "Reflection"]. If null, use all reasoning types.
+
 # config for the algorithm
 algorithm:
+  rollout_correction_bypass: False # following the newer verl implementation for rollout correction but we only enable basic bypass mode.
+
+  rollout_correction:
+    rollout_is: null                      # IS weights: "token", "sequence", or null
+    rollout_is_threshold: 2.0              # Upper threshold for IS weights
+    rollout_is_batch_normalize: false      # Batch normalize IS weights to mean=1.0
+    rollout_rs: null                       # Rejection sampling: "token", "sequence", "geometric", or null
+    rollout_rs_threshold: null             # RS upper threshold (required if rollout_rs is enabled)
+    rollout_rs_threshold_lower: null       # RS lower threshold (auto-reciprocal if null)
+    rollout_token_veto_threshold: null     # Per-token veto threshold (null = disabled)
+    bypass_mode: false  # Skip old_log_prob computation (sets π_old = π_rollout)
+    loss_type: ppo_clip            # Loss type in bypass mode: "ppo_clip" (default) or "reinforce"
+    rollout_is_alpha: 1.0                # Exponent for IS weights (only for "token" or "sequence" IS), 1.0 = standard IS, 0.0 = no IS
+
+  anchor_grpo: false  # If true, use anchor-based GRPO advantage calculation (determine the anchors from use_rm in non_tensor_batch)
 
   # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
   _target_: verl.trainer.config.AlgoConfig

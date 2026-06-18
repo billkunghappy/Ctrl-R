@@ -124,4 +124,24 @@ ENV/
 logs
 log
 outputs
+
+*.whl
+*.whl.*
 .history
+
+# Outputs
+validation_output
+rollout_output
+checkpoints
+
+# Others
+data
+.triton
+.ray
+.config
+# Ctrl-R: setup.sh-created artifacts (not committed)
+/Ctrl-G-VLLM/
+/data/
+/rollout_output/
+/validation_output/
+*.whl

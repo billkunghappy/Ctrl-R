@@ -61,6 +61,8 @@ from verl.utils.rollout_skip import RolloutSkip
 from verl.utils.seqlen_balancing import get_seqlen_balanced_partitions, log_seqlen_unbalance
 from verl.utils.torch_functional import masked_mean
 from verl.utils.tracking import ValidationGenerationsLogger
+import verl.utils.torch_functional as verl_F
+# from verl.workers.rollout.async_server import AsyncLLMServerManager
 
 WorkerType = type[Worker]
 
@@ -263,11 +265,20 @@ def compute_advantage(
         # Initialize the mask for GRPO calculation
         grpo_calculation_mask = data.batch["response_mask"]
         # Call compute_grpo_outcome_advantage with parameters matching its definition
+        anchor_grpo = config.get("anchor_grpo", False)
+        if anchor_grpo:
+            use_rm = data.non_tensor_batch.get("use_rm", None)
+            if use_rm is not None and len(use_rm) == len(data.non_tensor_batch["uid"]):
+                anchors = [1 if rm == 0 else 0 for rm in use_rm]
+            else:
+                print("⚠ Warning: anchor_grpo is True but use_rm is not available or has incorrect length, setting all samples as non-anchors.")
         advantages, returns = core_algos.compute_grpo_outcome_advantage(
             token_level_rewards=data.batch["token_level_rewards"],
             response_mask=grpo_calculation_mask,
             index=data.non_tensor_batch["uid"],
             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+            anchors=anchors if anchor_grpo else None,
+            config=config,
         )
         data.batch["advantages"] = advantages
         data.batch["returns"] = returns
@@ -534,7 +545,7 @@ class RayPPOTrainer:
             sampler=train_sampler,
         )
 
-        val_batch_size = self.config.data.val_batch_size  # Prefer config value if set
+        val_batch_size = self.config.data.get("val_batch_size", None)  # Prefer config value if set
         if val_batch_size is None:
             val_batch_size = len(self.val_dataset)
 
@@ -573,7 +584,14 @@ class RayPPOTrainer:
         except Exception as e:
             print(f"Warning: Could not set total_training_steps in config. Structure missing? Error: {e}")
 
-    def _dump_generations(self, inputs, outputs, gts, scores, reward_extra_infos_dict, dump_path):
+    def _sort_by_uid(self,d):
+        idx = sorted(range(len(d["uid"])), key=lambda i: d["uid"][i])
+        for k, v in d.items():
+            if len(v) != len(idx):
+                print(f"⚠️ WARNING: Length mismatch: {k} has length {len(v)}, but idx has length {len(idx)}. Returning unsorted data.")
+                return d
+        return {k: [v[i] for i in idx] for k, v in d.items()}
+    def _dump_generations(self, inputs, outputs, gts, scores, reward_extra_infos_dict, dump_path, sort_uid = None, replay_dir = ""):
         """Dump rollout/validation samples as JSONL."""
         os.makedirs(dump_path, exist_ok=True)
         filename = os.path.join(dump_path, f"{self.global_steps}.jsonl")
@@ -585,12 +603,25 @@ class RayPPOTrainer:
             "gts": gts,
             "score": scores,
             "step": [self.global_steps] * n,
-        }
-
+        }         
         for k, v in reward_extra_infos_dict.items():
             if len(v) == n:
-                base_data[k] = v
+                try:
+                    if v is not None and isinstance(v, np.ndarray):
+                        v = v.tolist()  # convert to list for json serialization
+                    if v is not None and isinstance(v, torch.Tensor):
+                        v = v.tolist()  # convert to list for json serialization
+                    json.dumps(v)  # check if it is json serializable
+                    base_data[k] = v
+                except Exception as e:
+                    print(f"Warning: {k} in reward_extra_infos_dict is not json serializable. Error: {e}")
+                
 
+        # Sort the data based on uid
+        if sort_uid is not None:
+            base_data['uid'] = sort_uid
+            base_data = self._sort_by_uid(base_data)
+        
         lines = []
         for i in range(n):
             entry = {k: v[i] for k, v in base_data.items()}
@@ -600,6 +631,111 @@ class RayPPOTrainer:
             f.write("\n".join(lines) + "\n")
 
         print(f"Dumped generations to {filename}")
+        
+        # Try to write replay file if replay_path is specified
+        # Will write a pickle file, which have a dict id:cnst_type:rollout
+        
+        if replay_dir != "":
+            # Define function to extract answer terms
+            import re
+            import pickle
+            def extract_answer_terms(output_text):
+                """
+                Extract all answers after 'Answer:'.
+                """
+                answers = re.findall(r"Answer:", output_text)
+                return [a.strip() for a in answers if a.strip()]
+
+            def has_repeated_answer(output_text, threshold):
+                answer_terms = extract_answer_terms(output_text)
+                if len(answer_terms) > threshold:
+                    return True
+                return False
+            # Create replay directory if not exists
+            os.makedirs(replay_dir, exist_ok=True)
+            if self.global_steps == 1:
+                # Use the initial replay file if exists
+                prev_replay_path = self.config.actor_rollout_ref.rollout.custom_rollout_args.replay_rollout_init_file
+            else:
+                prev_replay_path = os.path.join(replay_dir, f"{self.global_steps-1}.pkl")
+            to_del_prev_replay_path = os.path.join(replay_dir, f"{self.global_steps-1}.pkl") # To delete the previous replay file after writing the new one. Don't delete the initial one
+            write_replay_path = os.path.join(replay_dir, f"{self.global_steps}.pkl")
+            # Try to load existing replay data
+            if os.path.exists(prev_replay_path):
+                try:
+                    with open(prev_replay_path, "rb") as f:
+                        replay_data = pickle.load(f)
+                except Exception as e:
+                    print(f"⚠️ Warning: Failed to load existing replay file. Error: {e}")
+                    replay_data = {}
+            else:
+                print(f"⚠️ Replay file {prev_replay_path} does not exist. Creating a new one.")
+                replay_data = {}
+            try:
+                for i in range(n):
+                    # Get one line of data
+                    entry = {k: v[i] for k, v in base_data.items()}
+                    # Check the data
+                    use_cnst = entry['use_rm'] > 0
+                    correct = entry['acc']
+                    clean_output = not has_repeated_answer(entry['output'], 5)
+                    
+                    if use_cnst and correct and clean_output:
+                        # Write to replay file
+                        id = entry['id']
+                        cnst = self.config.actor_rollout_ref.rollout.custom_rollout_args.ctrlg_reasoning_type_list[entry['use_rm'] -1]
+                        # The output is actually decoded in dapo_ray_trainer, which does not skip_special_tokens when decoding
+                        # Can consider sending the output_tokens directly from there to avoid decoding and encoding again
+                        output_tokens = self.tokenizer.encode(entry['output'], add_special_tokens=False)
+                        if not id in replay_data:
+                            replay_data[id] = {}
+                        if not cnst in replay_data[id]:
+                            replay_data[id][cnst] = []
+                        # This check can be slow since each of the item is a list
+                        if not output_tokens in replay_data[id][cnst]:
+                            replay_data[id][cnst].append(output_tokens)
+                # Trunc the replay data by max_replay_num_per_constraint
+                max_replay_num_per_constraint = self.config.actor_rollout_ref.rollout.custom_rollout_args.get("max_replay_num_per_constraint", 5)
+                for id in replay_data:
+                    for cnst in replay_data[id]:
+                        if len(replay_data[id][cnst]) > max_replay_num_per_constraint:
+                            replay_data[id][cnst] = replay_data[id][cnst][-max_replay_num_per_constraint:]
+                        for id_list in replay_data[id][cnst]:
+                            # Check id length
+                            max_use_length = self.config.actor_rollout_ref.rollout.response_length - 10
+                            if len(id_list) > max_use_length:
+                                id_list = id_list[:max_use_length]
+                                print(f"⚠️ Warning: Truncated a replay rollout for id {id} and constraint {cnst} to response_length {max_use_length}")
+                # Save the replay data
+                with open(write_replay_path, "wb") as f:
+                    pickle.dump(replay_data, f)
+                print(f"Write replay file at {write_replay_path}")
+                # Delete the earlier replay file to save space
+                if os.path.exists(to_del_prev_replay_path):
+                    os.remove(to_del_prev_replay_path)
+                    print(f"🪣 Deleted previous replay file at {to_del_prev_replay_path}")
+                # Print some statistics
+                total_counts = 0
+                have_item = 0
+
+                expected_rollouts = 0
+                found_rollouts = 0
+
+                for id, cnst_to_rollout in replay_data.items():
+                    for cnst, rollout_list in cnst_to_rollout.items():
+                        total_counts += 1
+                        expected_rollouts += max_replay_num_per_constraint
+                        if len(rollout_list) > 0:
+                            have_item += 1
+                            found_rollouts += len(rollout_list)
+
+                print(f"Total id-cnst pairs: {total_counts}, Pairs with at least one rollout: {have_item}, Ratio: {have_item/total_counts:.4f}")
+                print(f"Total expected rollouts (assuming {max_replay_num_per_constraint} per pair): {expected_rollouts}, Found rollouts: {found_rollouts}, Ratio: {found_rollouts/expected_rollouts:.4f}")
+
+            except Exception as e:
+                print(f"Warning: Failed to write replay file. Error: {e}")
+                return
+
 
     def _maybe_log_val_generations(self, inputs, outputs, scores):
         """Log a table of validation samples to the configured logger (wandb or swanlab)"""
@@ -1089,6 +1225,17 @@ class RayPPOTrainer:
         )
         next_step_profile = False
 
+        # custom config
+        try: 
+            use_batch_exp_r = self.config.actor_rollout_ref.rollout.custom_rollout_args.batch_exp_r
+        except Exception as e:
+            print(f"Warning: custom_rollout_args.batch_exp_r not found in config, using None. Error: {e}")
+            use_batch_exp_r = None
+        use_temperature = {
+            "temperature": self.config.actor_rollout_ref.rollout.temperature,
+            # Currently deprecated, but kept for backward compatibility
+            # "rm_temperature": self.config.actor_rollout_ref.rollout.custom_rollout_args.temperature_exp,
+        }
         for epoch in range(self.config.trainer.total_epochs):
             for batch_dict in self.train_dataloader:
                 metrics = {}
@@ -1117,6 +1264,13 @@ class RayPPOTrainer:
                     non_tensor_batch_keys_to_pop.append("raw_prompt")
                 if "tools_kwargs" in batch.non_tensor_batch:
                     non_tensor_batch_keys_to_pop.append("tools_kwargs")
+                if "id" in batch.non_tensor_batch:
+                    # we will use id to log validation metrics
+                    non_tensor_batch_keys_to_pop.append("id")
+                # Add, pass the reward model into the non_tensor_batch
+                # gt is at non_tensor_batch["reward_model"]["ground_truth"]    
+                if "reward_model" in batch.non_tensor_batch:
+                    non_tensor_batch_keys_to_pop.append("reward_model")
                 if "interaction_kwargs" in batch.non_tensor_batch:
                     non_tensor_batch_keys_to_pop.append("interaction_kwargs")
                 if "index" in batch.non_tensor_batch:
@@ -1128,6 +1282,9 @@ class RayPPOTrainer:
                     batch_keys=batch_keys_to_pop,
                     non_tensor_batch_keys=non_tensor_batch_keys_to_pop,
                 )
+                if use_batch_exp_r is not None:
+                    gen_batch.meta_info["batch_exp_r"] = use_batch_exp_r
+                gen_batch.meta_info["use_temperature"] = use_temperature
 
                 # pass global_steps to trace
                 gen_batch.meta_info["global_steps"] = self.global_steps
@@ -1192,9 +1349,13 @@ class RayPPOTrainer:
                         if self.config.reward_model.launch_reward_fn_async:
                             future_reward = compute_reward_async.remote(data=batch, reward_fn=self.reward_fn)
                         else:
-                            reward_tensor, reward_extra_infos_dict = compute_reward(batch, self.reward_fn)
+                            reward_tensor, reward_extra_infos_dict = compute_reward(batch, self.reward_fn)                            
 
                     # recompute old_log_probs
+                    def dynamic_temperature(entropy, temperature=1.6, alpha=0.3):
+                        T = temperature * torch.exp(-alpha * entropy)
+                        T = torch.clamp(T, min=0.2, max=2.0).item()
+                        return T
                     with marked_timer("old_log_prob", timing_raw, color="blue"):
                         old_log_prob = self.actor_rollout_wg.compute_log_prob(batch)
                         entropys = old_log_prob.batch["entropys"]
@@ -1204,6 +1365,39 @@ class RayPPOTrainer:
                         old_log_prob_metrics = {"actor/entropy": entropy_agg.detach().item()}
                         metrics.update(old_log_prob_metrics)
                         old_log_prob.batch.pop("entropys")
+                        # Calculate sequence entropy
+                        sequence_entropy = verl_F.masked_mean(entropys, response_masks, axis=-1).detach()
+                        # calculate average sequence entropy for data with use_rm == 1 or 0
+                        use_rm = torch.LongTensor(batch.non_tensor_batch["use_rm"]).to(sequence_entropy.device)
+                        sequence_entropy_use_rm = verl_F.masked_mean(sequence_entropy, use_rm)
+                        sequence_entropy_not_use_rm = verl_F.masked_mean(sequence_entropy, use_rm == 0)
+                        metrics.update(
+                            {
+                                "actor/entropy_loss_rm": sequence_entropy_use_rm.detach().item(),
+                                "actor/entropy_loss_no_rm": sequence_entropy_not_use_rm.detach().item(),
+                            }
+                        )
+                        if self.config.actor_rollout_ref.rollout.custom_rollout_args.dynamic_batch_exp_r:
+                            entropy_thres = self.config.actor_rollout_ref.rollout.custom_rollout_args.dynamic_batch_exp_entropy_thres
+                            # if dynamic_batch_exp_r is enabled, we need to use sequence_entropy to determine whether to set the batch_exp_r to -1 (diable explore)
+                            if sequence_entropy_not_use_rm.detach().item() > entropy_thres:
+                                print(f"⚙️ ==>> sequence_entropy_not_use_rm: {sequence_entropy_not_use_rm.detach().item()} > {entropy_thres}, set batch_exp_r to -1")
+                                use_batch_exp_r = -1
+                            else:
+                                print(f"⚙️ ==>> sequence_entropy_not_use_rm: {sequence_entropy_not_use_rm.detach().item()} <= {entropy_thres}, set batch_exp_r back to {self.config.actor_rollout_ref.rollout.custom_rollout_args.batch_exp_r}")
+                                use_batch_exp_r = self.config.actor_rollout_ref.rollout.custom_rollout_args.batch_exp_r
+                        if self.config.actor_rollout_ref.rollout.custom_rollout_args.dynamic_temperature_global:
+                            use_temperature = {
+                                "temperature": dynamic_temperature(sequence_entropy_not_use_rm),
+                                "rm_temperature": dynamic_temperature(sequence_entropy_use_rm),
+                            }
+                            metrics.update(
+                                {
+                                    "actor/temperature": use_temperature["temperature"],
+                                    "actor/rm_temperature": use_temperature["rm_temperature"],
+                                }
+                            )
+                        batch = batch.union(DataProto.from_single_dict({"sequence_entropy": sequence_entropy}))
                         batch = batch.union(old_log_prob)
 
                         if "rollout_log_probs" in batch.batch.keys():
@@ -1243,7 +1437,9 @@ class RayPPOTrainer:
                                 batch, kl_ctrl=self.kl_ctrl_in_reward, kl_penalty=self.config.algorithm.kl_penalty
                             )
                             metrics.update(kl_metrics)
+                            print(f"🤯 ==>> Using KL in reward, KL metrics: {kl_metrics}")
                         else:
+                            print(f"🤯 ==>> Not using KL in reward")
                             batch.batch["token_level_rewards"] = batch.batch["token_level_scores"]
 
                         # compute advantages, executed on the driver process
@@ -1275,6 +1471,7 @@ class RayPPOTrainer:
                         with marked_timer("update_actor", timing_raw, color="red"):
                             batch.meta_info["multi_turn"] = self.config.actor_rollout_ref.rollout.multi_turn.enable
                             actor_output = self.actor_rollout_wg.update_actor(batch)
+                            # update actor will called the function `update_policy`
                         actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
                         metrics.update(actor_output_metrics)
 
@@ -1282,19 +1479,60 @@ class RayPPOTrainer:
                     rollout_data_dir = self.config.trainer.get("rollout_data_dir", None)
                     if rollout_data_dir:
                         with marked_timer("dump_rollout_generations", timing_raw, color="green"):
-                            inputs = self.tokenizer.batch_decode(batch.batch["prompts"], skip_special_tokens=True)
-                            outputs = self.tokenizer.batch_decode(batch.batch["responses"], skip_special_tokens=True)
+                            inputs = [i_token.replace("<|endoftext|>", "") for i_token in self.tokenizer.batch_decode(batch.batch["prompts"], skip_special_tokens=False)]
+                            outputs = []
+                            for o in self.tokenizer.batch_decode(batch.batch["responses"], skip_special_tokens=False):
+                                # Remove the end of text token if it exists
+                                if "<|endoftext|>" in o:
+                                    outputs.append(o.split("<|endoftext|>")[0] + "<|endoftext|>")
+                                else:
+                                    outputs.append(o)
                             scores = batch.batch["token_level_scores"].sum(-1).cpu().tolist()
                             sample_gts = [
                                 item.non_tensor_batch.get("reward_model", {}).get("ground_truth", None)
                                 for item in batch
                             ]
-
                             if "request_id" in batch.non_tensor_batch:
                                 reward_extra_infos_dict.setdefault(
                                     "request_id",
                                     batch.non_tensor_batch["request_id"].tolist(),
                                 )
+                            advantages = batch.batch["advantages"][:, 0].cpu().tolist()
+                            sequence_entropy = batch.batch["sequence_entropy"].cpu().tolist()
+                            # print(f"==>> batch.batch['advantages'][0]: {batch.batch['advantages'][0]}")
+                            # Display advantages
+                            reward_extra_infos_dict["advantages"] = advantages
+                            reward_extra_infos_dict["sequence_entropy"] = sequence_entropy
+
+                            # Send the uid to dump function
+                            uid_list = [uid for uid in batch.non_tensor_batch["uid"]]
+                            # Sort the same rollout based on the reasoning module used
+                            # TODO: Fix the code here. Determine the reasoning module used and assign value to uid
+                            reasoning_module_path = self.config.actor_rollout_ref.rollout.custom_rollout_args.reasoning_module_path
+                            if reasoning_module_path is not None:
+                                try:
+                                    if ".json" == reasoning_module_path[-5:]:
+                                        reasoning_modules = json.load(open(reasoning_module_path, "r"))
+                                    elif ".jsonl" == reasoning_module_path[-6:]:
+                                        reasoning_modules = []
+                                        for line in open(reasoning_module_path, "r").readlines():
+                                            reasoning_modules += json.loads(line.strip())['ideas']
+                                    else:
+                                        raise ValueError(f"Unsupported reasoning module file format: {reasoning_module_path}")
+                                    used_r_module_list = []
+                                    for d_idx, output in enumerate(outputs):
+                                        used_r_module = 0 # 0 is none
+                                        for r_idx, r_module in enumerate(reasoning_modules):
+                                            if r_module in output:
+                                                used_r_module = (r_idx + 1) # 1 to 16
+                                                break
+                                        # Add to uid for sorting
+                                        uid_list[d_idx] += f"-{used_r_module*0.000001}"
+                                        used_r_module_list.append(used_r_module)
+                                    # Also add another key to the reward_extra_infos_dict
+                                    reward_extra_infos_dict["used_r_module"] = used_r_module_list
+                                except:
+                                    print("🚨 WARNING: Cannot load reasoning modules...")
 
                             self._dump_generations(
                                 inputs=inputs,
@@ -1303,6 +1541,7 @@ class RayPPOTrainer:
                                 scores=scores,
                                 reward_extra_infos_dict=reward_extra_infos_dict,
                                 dump_path=rollout_data_dir,
+                                sort_uid = uid_list
                             )
 
                     # validate
